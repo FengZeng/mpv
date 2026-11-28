@@ -1,0 +1,12 @@
+Backport FFmpeg commit c6498178bbfcdb6cc67ce01242f3faeb9d039119 to n8.1.
+
+diff --git a/libavfilter/vsrc_gfxcapture_winrt.cpp b/libavfilter/vsrc_gfxcapture_winrt.cpp
+--- a/libavfilter/vsrc_gfxcapture_winrt.cpp
++++ b/libavfilter/vsrc_gfxcapture_winrt.cpp
+@@ -54,5 +54,6 @@ extern "C" {
+ #include <mutex>
+ #include <regex>
+ #include <string>
++#include <system_error>
+ #include <thread>
+ #include <type_traits>

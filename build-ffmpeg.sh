@@ -96,6 +96,11 @@ mkdir -p "$FFMPEG_DIR"
 curl --fail --location --retry 3 --retry-delay 2 --output "$FFMPEG_TARBALL" "$FFMPEG_SOURCE_URL"
 tar -zxf "$FFMPEG_TARBALL" -C "$FFMPEG_DIR" --strip-components=1
 
+if [[ "$TARGET_OS" == "mingw32" ]]; then
+    patch -d "$FFMPEG_DIR" -p1 -N -t \
+        < "$PROJECT_ROOT/patches/ffmpeg/0001-gfxcapture-winrt-include-system-error.patch"
+fi
+
 pushd "$FFMPEG_DIR"
 
 CONFIGURE_ARGS=(
