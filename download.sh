@@ -10,9 +10,18 @@ VERSION_FILE="$MPV_DIR/.mpv-version"
 TARBALL="$VENDOR_DIR/mpv-v${MPV_VERSION}.tar.gz"
 SOURCE_URL="https://github.com/mpv-player/mpv/archive/refs/tags/v${MPV_VERSION}.tar.gz"
 
+apply_disc_image_patch() {
+    local patch_file="$PROJECT_ROOT/patches/mpv/0002-play-loopback-disc-images.patch"
+    if git -C "$PROJECT_ROOT" apply --reverse --check --directory=vendor/mpv "$patch_file" 2>/dev/null; then
+        return
+    fi
+    git -C "$PROJECT_ROOT" apply --directory=vendor/mpv "$patch_file"
+}
+
 mkdir -p "$VENDOR_DIR"
 
 if [ -f "$VERSION_FILE" ] && [ "$(cat "$VERSION_FILE")" = "$MPV_VERSION" ]; then
+    apply_disc_image_patch
     echo "mpv v${MPV_VERSION} already exists at $MPV_DIR"
     exit 0
 fi
@@ -86,6 +95,7 @@ mkdir -p "$MPV_DIR"
 curl --fail --location --retry 3 --retry-delay 2 --output "$TARBALL" "$SOURCE_URL"
 tar -zxf "$TARBALL" -C "$MPV_DIR" --strip-components=1 && apply_patch
 patch -d vendor/mpv -p1 -N < patches/mpv/0001-ao_coreaudio-fix-init-failure-on-macOS-27.patch
+apply_disc_image_patch
 echo "$MPV_VERSION" > "$VERSION_FILE"
 rm -f "$TARBALL"
 echo "Done: $MPV_DIR"

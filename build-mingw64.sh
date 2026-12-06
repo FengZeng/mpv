@@ -10,6 +10,7 @@ MINGW_PREFIX="${MINGW_PREFIX:-/mingw64}"
 FFMPEG_BUILD_NAME="${FFMPEG_BUILD_NAME:-$(basename "$MINGW_PREFIX")}"
 FFMPEG_PREFIX="${FFMPEG_PREFIX:-$PROJECT_ROOT/vendor/ffmpeg-build/$FFMPEG_BUILD_NAME}"
 LOCAL_INSTALL_PREFIX="$PROJECT_ROOT/install"
+UDFREAD_PREFIX="$LOCAL_INSTALL_PREFIX/libudfread/$(basename "$MINGW_PREFIX")"
 
 if [ ! -d "$MPV_DIR" ]; then
     echo "Missing mpv source: $MPV_DIR"
@@ -25,14 +26,14 @@ fi
 
 export PATH="$MINGW_PREFIX/bin:$PATH"
 export PKG_CONFIG="$MINGW_PREFIX/bin/pkg-config"
-LOCAL_PKG_CONFIG_DIR="$LOCAL_INSTALL_PREFIX/lib/pkgconfig"
+LOCAL_PKG_CONFIG_DIRS="$UDFREAD_PREFIX/lib/pkgconfig:$LOCAL_INSTALL_PREFIX/lib/pkgconfig"
 if [ -d "$FFMPEG_PREFIX" ]; then
     export PATH="$FFMPEG_PREFIX/bin:$PATH"
-    export PKG_CONFIG_PATH="$LOCAL_PKG_CONFIG_DIR:$FFMPEG_PREFIX/lib/pkgconfig:$MINGW_PREFIX/lib/pkgconfig:$MINGW_PREFIX/share/pkgconfig:${PKG_CONFIG_PATH:-}"
-    export PKG_CONFIG_LIBDIR="$LOCAL_PKG_CONFIG_DIR:$FFMPEG_PREFIX/lib/pkgconfig:$MINGW_PREFIX/lib/pkgconfig:$MINGW_PREFIX/share/pkgconfig"
+    export PKG_CONFIG_PATH="$LOCAL_PKG_CONFIG_DIRS:$FFMPEG_PREFIX/lib/pkgconfig:$MINGW_PREFIX/lib/pkgconfig:$MINGW_PREFIX/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+    export PKG_CONFIG_LIBDIR="$LOCAL_PKG_CONFIG_DIRS:$FFMPEG_PREFIX/lib/pkgconfig:$MINGW_PREFIX/lib/pkgconfig:$MINGW_PREFIX/share/pkgconfig"
 else
-    export PKG_CONFIG_PATH="$LOCAL_PKG_CONFIG_DIR:$MINGW_PREFIX/lib/pkgconfig:$MINGW_PREFIX/share/pkgconfig:${PKG_CONFIG_PATH:-}"
-    export PKG_CONFIG_LIBDIR="$LOCAL_PKG_CONFIG_DIR:$MINGW_PREFIX/lib/pkgconfig:$MINGW_PREFIX/share/pkgconfig"
+    export PKG_CONFIG_PATH="$LOCAL_PKG_CONFIG_DIRS:$MINGW_PREFIX/lib/pkgconfig:$MINGW_PREFIX/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+    export PKG_CONFIG_LIBDIR="$LOCAL_PKG_CONFIG_DIRS:$MINGW_PREFIX/lib/pkgconfig:$MINGW_PREFIX/share/pkgconfig"
 fi
 
 if ! command -v meson >/dev/null 2>&1; then
@@ -44,6 +45,8 @@ if ! command -v ninja >/dev/null 2>&1; then
     exit 1
 fi
 
+bash "$PROJECT_ROOT/build-udfread.sh" "$UDFREAD_PREFIX"
+
 echo "Building with MINGW_PREFIX=$MINGW_PREFIX"
 echo "Building with FFMPEG_PREFIX=$FFMPEG_PREFIX (exists: $([ -d "$FFMPEG_PREFIX" ] && echo yes || echo no))"
 echo "Using PKG_CONFIG_PATH=$PKG_CONFIG_PATH"
@@ -54,6 +57,7 @@ MESON_ARGS=(
     --buildtype=release
     -Dlibmpv=true
     -Dcplayer=false
+    -Dbluray-udf-fallback=enabled
     -Dvulkan=enabled
     -Dlua=enabled
     -Dlibarchive=disabled

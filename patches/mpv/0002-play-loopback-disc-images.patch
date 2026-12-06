@@ -1,0 +1,819 @@
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -641,6 +641,8 @@
+ if features['dvdnav']
+     dependencies += dvdnav
+     sources += files('stream/stream_dvdnav.c')
++    features += {'dvdnav-open-stream': cc.has_function('dvdnav_open_stream',
++        prefix: '#include <dvdnav/dvdnav.h>', dependencies: dvdnav)}
+ endif
+ 
+ iconv = dependency('iconv', required: get_option('iconv'))
+@@ -683,6 +685,20 @@
+ if features['libbluray']
+     dependencies += libbluray
+     sources += files('stream/stream_bluray.c')
++    features += {'bluray-open-stream': cc.has_function('bd_open_stream',
++        prefix: '#include <libbluray/bluray.h>', dependencies: libbluray)}
++endif
++
++bluray_udf_opt = get_option('bluray-udf-fallback').require(
++    features.get('bluray-open-stream', false),
++    error_message: 'libbluray must support bd_open_stream',
++)
++libudfread = dependency('libudfread', version: '>= 1.1.2', required: bluray_udf_opt)
++features += {'bluray-udf-fallback': libudfread.found() and
++    cc.has_function('bd_open_files', prefix: '#include <libbluray/bluray.h>',
++                    dependencies: libbluray, required: bluray_udf_opt)}
++if features['bluray-udf-fallback']
++    dependencies += libudfread
+ endif
+ 
+ libm = cc.find_library('m', required: false)
+diff --git a/meson.options b/meson.options
+--- a/meson.options
++++ b/meson.options
+@@ -19,6 +19,7 @@
+ option('libarchive', type: 'feature', value: 'auto', description: 'libarchive wrapper for reading zip files and more')
+ option('libavdevice', type: 'feature', value: 'auto', description: 'libavdevice')
+ option('libbluray', type: 'feature', value: 'auto', description: 'Bluray support')
++option('bluray-udf-fallback', type: 'feature', value: 'auto', description: 'Size-aware UDF fallback for remote Blu-ray images')
+ option('lua',
+     type: 'combo',
+     choices: ['lua', 'lua52', 'lua5.2', 'lua-5.2', 'luajit', 'lua51',
+diff --git a/stream/stream.c b/stream/stream.c
+--- a/stream/stream.c
++++ b/stream/stream.c
+@@ -481,6 +481,54 @@
+     return s;
+ }
+ 
++bool stream_is_loopback_disc_image(const char *url)
++{
++    const char prefix[] = "http://127.0.0.1:";
++    const char route[] = "/stream/";
++    if (strncmp(url, prefix, sizeof(prefix) - 1) != 0)
++        return false;
++
++    const char *port = url + sizeof(prefix) - 1;
++    size_t digits = strspn(port, "0123456789");
++    if (digits == 0 || digits > 5 || strncmp(port + digits, route, sizeof(route) - 1))
++        return false;
++    unsigned long number = strtoul(port, NULL, 10);
++    if (number == 0 || number > 65535)
++        return false;
++
++    const char *token = port + digits + sizeof(route) - 1;
++    size_t length = strspn(token, "abcdefghijklmnopqrstuvwxyz"
++                                  "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_");
++    return length > 0 && length <= 64 && token[length] == '\0';
++}
++
++struct stream *stream_open_loopback_disc_image(struct stream *parent, const char *url)
++{
++    if (!parent->access_references || mp_cancel_test(parent->cancel))
++        return NULL;
++
++    struct stream_open_args args = {
++        .global = parent->global,
++        .cancel = parent->cancel,
++        .url = url,
++        .flags = STREAM_READ | STREAM_ORIGIN_NET | STREAM_LOOPBACK_DISC_IMAGE,
++        .sinfo = &stream_info_ffmpeg,
++    };
++    struct stream *image;
++    if (stream_create_with_args(&args, &image) != STREAM_OK)
++        return NULL;
++    if (!image->seekable || stream_get_size(image) <= 0) {
++        MP_ERR(parent, "The remote disc image requires a known size and byte-range seeking.\n");
++        free_stream(image);
++        return NULL;
++    }
++
++    parent->streaming = image->streaming;
++    parent->is_network = image->is_network;
++    parent->stream_origin = image->stream_origin;
++    return image;
++}
++
+ stream_t *open_output_stream(const char *filename, struct mpv_global *global)
+ {
+     struct stream *s = stream_create(filename, STREAM_ORIGIN_DIRECT | STREAM_WRITE,
+diff --git a/stream/stream.h b/stream/stream.h
+--- a/stream/stream.h
++++ b/stream/stream.h
+@@ -54,6 +54,7 @@
+ #define STREAM_LOCAL_FS_ONLY      (1 << 5) // stream_file only, no URLs
+ #define STREAM_LESS_NOISE         (1 << 6) // try to log errors only
+ #define STREAM_ALLOW_PARTIAL_READ (1 << 7) // allows partial read with stream_read_file()
++#define STREAM_LOOPBACK_DISC_IMAGE (1 << 8) // bounded ranges from the internal HTTP gateway
+ 
+ // Default flags used by stream_read_file().
+ #define STREAM_READ_FILE_FLAGS_DEFAULT \
+@@ -258,6 +259,8 @@
+ struct stream *stream_create(const char *url, int flags,
+                              struct mp_cancel *c, struct mpv_global *global);
+ stream_t *open_output_stream(const char *filename, struct mpv_global *global);
++bool stream_is_loopback_disc_image(const char *url);
++struct stream *stream_open_loopback_disc_image(struct stream *parent, const char *url);
+ 
+ void mp_url_unescape_inplace(char *buf);
+ char *mp_url_unescape(void *talloc_ctx, char *url);
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -28,6 +28,7 @@
+ 
+ #include <string.h>
+ #include <assert.h>
++#include <limits.h>
+ 
+ #include <libbluray/bluray.h>
+ #include <libbluray/meta_data.h>
+@@ -38,9 +39,19 @@
+ #include <libavutil/common.h>
+ 
+ #include "config.h"
++
++#if HAVE_BLURAY_UDF_FALLBACK
++#include <libbluray/filesystem.h>
++#include <udfread/blockinput.h>
++#include <udfread/udfread.h>
++
++#include "mpv/client.h"
++#endif
++
+ #include "mpv_talloc.h"
+ #include "common/common.h"
+ #include "common/msg.h"
++#include "misc/thread_tools.h"
+ #include "options/m_config.h"
+ #include "options/options.h"
+ #include "options/path.h"
+@@ -51,6 +62,7 @@
+ #include "video/mp_image.h"
+ 
+ #define BLURAY_SECTOR_SIZE     6144
++#define DISC_IMAGE_BLOCK_SIZE 2048
+ 
+ #define BLURAY_DEFAULT_ANGLE      0
+ #define BLURAY_DEFAULT_CHAPTER    0
+@@ -89,6 +101,10 @@
+ 
+ struct bluray_priv_s {
+     BLURAY *bd;
++    stream_t *image;
++#if HAVE_BLURAY_UDF_FALLBACK
++    struct bluray_udf *image_udf;
++#endif
+     BLURAY_TITLE_INFO *title_info;
+     int num_titles;
+     int current_angle;
+@@ -123,6 +139,10 @@
+         bd_free_title_info(priv->title_info);
+     if (priv->bd)
+         bd_close(priv->bd);
++#if HAVE_BLURAY_UDF_FALLBACK
++    talloc_free(priv->image_udf);
++#endif
++    free_stream(priv->image);
+ }
+ 
+ static void handle_event(stream_t *s, const BD_EVENT *ev)
+@@ -405,7 +425,191 @@
+     }
+ }
+ 
+-static int bluray_stream_open_internal(stream_t *s)
++#if HAVE_BLURAY_OPEN_STREAM
++static int bluray_read_image_blocks(void *opaque, void *buffer, int lba, int blocks)
++{
++    stream_t *image = opaque;
++    if (lba < 0 || blocks <= 0 || blocks > INT_MAX / DISC_IMAGE_BLOCK_SIZE ||
++        mp_cancel_test(image->cancel))
++        return -1;
++    if (!stream_seek(image, (int64_t)lba * DISC_IMAGE_BLOCK_SIZE))
++        return -1;
++
++    int bytes = stream_read(image, buffer, blocks * DISC_IMAGE_BLOCK_SIZE);
++    return mp_cancel_test(image->cancel) ? -1 : bytes / DISC_IMAGE_BLOCK_SIZE;
++}
++#endif
++
++#if HAVE_BLURAY_UDF_FALLBACK
++typedef int (*read_image_blocks_fn)(void *opaque, void *buffer, int lba, int blocks);
++
++struct bluray_udf {
++    udfread_block_input input;
++    void *opaque;
++    read_image_blocks_fn read_blocks;
++    uint32_t blocks;
++    mp_mutex lock;
++    udfread *volume;
++};
++
++static void close_bluray_udf(void *opaque)
++{
++    struct bluray_udf *udf = opaque;
++    udfread_close(udf->volume);
++    mp_mutex_destroy(&udf->lock);
++}
++
++static int read_udf_blocks(udfread_block_input *input, uint32_t lba,
++                           void *buffer, uint32_t blocks, int flags)
++{
++    struct bluray_udf *udf = (struct bluray_udf *)input;
++    if (lba >= udf->blocks || blocks == 0)
++        return 0;
++    blocks = MPMIN(blocks, udf->blocks - lba);
++
++    // Separate files may access a single block reader concurrently.
++    mp_mutex_lock(&udf->lock);
++    int read = udf->read_blocks(udf->opaque, buffer, lba, blocks);
++    mp_mutex_unlock(&udf->lock);
++    return read >= 0 && (uint32_t)read <= blocks ? read : -1;
++}
++
++static uint32_t get_udf_size(udfread_block_input *input)
++{
++    return ((struct bluray_udf *)input)->blocks;
++}
++
++static void close_udf_file(BD_FILE_H *file)
++{
++    udfread_file_close(file->internal);
++    talloc_free(file);
++}
++
++static int64_t seek_udf_file(BD_FILE_H *file, int64_t offset, int32_t origin)
++{
++    switch (origin) {
++    case SEEK_SET: return udfread_file_seek(file->internal, offset, UDF_SEEK_SET);
++    case SEEK_CUR: return udfread_file_seek(file->internal, offset, UDF_SEEK_CUR);
++    case SEEK_END: return udfread_file_seek(file->internal, offset, UDF_SEEK_END);
++    default: return -1;
++    }
++}
++
++static int64_t tell_udf_file(BD_FILE_H *file)
++{
++    return udfread_file_tell(file->internal);
++}
++
++static int64_t read_udf_file(BD_FILE_H *file, uint8_t *buf, int64_t size)
++{
++    if (size < 0 || size > PTRDIFF_MAX)
++        return -1;
++    return udfread_file_read(file->internal, buf, size);
++}
++
++static BD_FILE_H *open_udf_file(void *volume, const char *path)
++{
++    UDFFILE *file = udfread_file_open(volume, path);
++    if (!file)
++        return NULL;
++
++    BD_FILE_H *handle = talloc_ptrtype(NULL, handle);
++    *handle = (BD_FILE_H){
++        .internal = file,
++        .close = close_udf_file,
++        .seek = seek_udf_file,
++        .tell = tell_udf_file,
++        .read = read_udf_file,
++    };
++    return handle;
++}
++
++static void close_udf_dir(BD_DIR_H *dir)
++{
++    udfread_closedir(dir->internal);
++    talloc_free(dir);
++}
++
++static int read_udf_dir(BD_DIR_H *dir, BD_DIRENT *entry)
++{
++    struct udfread_dirent value;
++    if (!udfread_readdir(dir->internal, &value))
++        return 1;
++    snprintf(entry->d_name, sizeof(entry->d_name), "%s", value.d_name);
++    return 0;
++}
++
++static BD_DIR_H *open_udf_dir(void *volume, const char *path)
++{
++    UDFDIR *dir = udfread_opendir(volume, path);
++    if (!dir)
++        return NULL;
++
++    BD_DIR_H *handle = talloc_ptrtype(NULL, handle);
++    *handle = (BD_DIR_H){
++        .internal = dir,
++        .close = close_udf_dir,
++        .read = read_udf_dir,
++    };
++    return handle;
++}
++
++static BLURAY *open_bluray_with_udf_size(uint64_t image_size, void *opaque,
++                                         read_image_blocks_fn read_blocks,
++                                         struct bluray_udf **udf_out)
++{
++    uint64_t blocks = image_size / DISC_IMAGE_BLOCK_SIZE;
++    if (blocks == 0 || blocks > INT_MAX || !read_blocks)
++        return NULL;
++
++    struct bluray_udf *udf = talloc_zero(NULL, struct bluray_udf);
++    if (mp_mutex_init(&udf->lock) != 0) {
++        talloc_free(udf);
++        return NULL;
++    }
++    talloc_set_destructor(udf, close_bluray_udf);
++    udf->input = (udfread_block_input){
++        .read = read_udf_blocks,
++        .size = get_udf_size,
++    };
++    udf->opaque = opaque;
++    udf->read_blocks = read_blocks;
++    udf->blocks = blocks;
++    udf->volume = udfread_init();
++    if (!udf->volume || udfread_open_input(udf->volume, &udf->input) != 0) {
++        talloc_free(udf);
++        return NULL;
++    }
++
++    BLURAY *bd = bd_init();
++    if (!bd || !bd_open_files(bd, udf->volume, open_udf_dir, open_udf_file)) {
++        if (bd)
++            bd_close(bd);
++        talloc_free(udf);
++        return NULL;
++    }
++
++    *udf_out = udf;
++    return bd;
++}
++
++// Optional Soia API. The caller owns the reader, which is only used during
++// this call. A successful result means libbluray recognized a Blu-ray disc.
++MPV_EXPORT int soia_probe_bluray_udf(uint64_t image_size, void *opaque,
++                                    read_image_blocks_fn read_blocks)
++{
++    struct bluray_udf *udf = NULL;
++    BLURAY *bd = open_bluray_with_udf_size(image_size, opaque, read_blocks, &udf);
++    if (!bd)
++        return 0;
++
++    bd_close(bd);
++    talloc_free(udf);
++    return 1;
++}
++#endif
++
++static int bluray_stream_open_internal(stream_t *s, bool allow_remote_image)
+ {
+     struct bluray_priv_s *b = s->priv;
+ 
+@@ -436,9 +640,37 @@
+         bd_set_debug_mask(0);
+ 
+     /* open device */
+-    char *device_tmp = mp_get_user_path(NULL, s->global, device);
+-    BLURAY *bd = bd_open(device_tmp, NULL);
+-    talloc_free(device_tmp);
++    BLURAY *bd = NULL;
++    if (stream_is_loopback_disc_image(device)) {
++        if (!allow_remote_image) {
++            ret = STREAM_UNSAFE;
++            goto err;
++        }
++#if HAVE_BLURAY_OPEN_STREAM
++        b->image = stream_open_loopback_disc_image(s, device);
++        if (b->image) {
++            bd = bd_init();
++            if (bd && !bd_open_stream(bd, b->image, bluray_read_image_blocks)) {
++                bd_close(bd);
++                bd = NULL;
++#if HAVE_BLURAY_UDF_FALLBACK
++                // The block-only libbluray API cannot locate end-of-disc UDF anchors.
++                int64_t size = stream_get_size(b->image);
++                if (size > 0 && !mp_cancel_test(b->image->cancel)) {
++                    bd = open_bluray_with_udf_size(size, b->image, bluray_read_image_blocks,
++                                                   &b->image_udf);
++                    if (bd)
++                        MP_VERBOSE(s, "Opened Blu-ray with size-aware UDF access.\n");
++                }
++#endif
++            }
++        }
++#endif
++    } else {
++        char *device_tmp = mp_get_user_path(NULL, s->global, device);
++        bd = bd_open(device_tmp, NULL);
++        talloc_free(device_tmp);
++    }
+     if (!bd) {
+         MP_ERR(s, "Couldn't open Blu-ray device: %s\n", device);
+         ret = STREAM_UNSUPPORTED;
+@@ -506,8 +738,11 @@
+     return ret;
+ }
+ 
+-static int bluray_stream_open(stream_t *s)
+-{
++static int bluray_stream_open(stream_t *s, const struct stream_open_args *args)
++{
++    if (args->special_arg)
++        return STREAM_UNSUPPORTED;
++
+     struct bluray_priv_s *b = talloc_zero(s, struct bluray_priv_s);
+     s->priv = b;
+ 
+@@ -554,13 +789,19 @@
+ 
+     b->cfg_device = bstrto0(b, bdevice);
+ 
+-    return bluray_stream_open_internal(s);
++    return bluray_stream_open_internal(s, (args->flags & STREAM_ORIGIN_MASK) == STREAM_ORIGIN_DIRECT);
+ }
+ 
+ const stream_info_t stream_info_bluray = {
+     .name = "bd",
+-    .open = bluray_stream_open,
+-    .protocols = (const char*const[]){ "bd", "br", "bluray", NULL },
++    .open2 = bluray_stream_open,
++    .protocols = (const char*const[]){
++        "bd", "br", "bluray",
++#if HAVE_BLURAY_OPEN_STREAM
++        "soia-bluray",
++#endif
++        NULL,
++    },
+     .stream_origin = STREAM_ORIGIN_UNSAFE,
+ };
+ 
+@@ -641,7 +882,7 @@
+         goto unsupported;
+ 
+     MP_INFO(stream, "BDMV detected. Redirecting to bluray://\n");
+-    return bluray_stream_open_internal(stream);
++    return bluray_stream_open_internal(stream, false);
+ 
+ unsupported:
+     talloc_free(priv);
+diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
+--- a/stream/stream_dvdnav.c
++++ b/stream/stream_dvdnav.c
+@@ -44,6 +44,7 @@
+ #include "options/options.h"
+ #include "common/msg.h"
+ #include "input/input.h"
++#include "misc/thread_tools.h"
+ #include "options/m_config.h"
+ #include "options/path.h"
+ #include "osdep/timer.h"
+@@ -56,6 +57,9 @@
+ 
+ struct priv {
+     dvdnav_t *dvdnav;                   // handle to libdvdnav stuff
++    stream_t *image;
++    int64_t image_size;
++    bool image_eof;
+     char *filename;                     // path
+     unsigned int duration;              // in milliseconds
+     int mousex, mousey;
+@@ -281,6 +285,9 @@
+     struct priv *priv = s->priv;
+     dvdnav_t *dvdnav = priv->dvdnav;
+ 
++    if (priv->image_eof)
++        return 0;
++
+     if (max_len < 2048) {
+         MP_FATAL(s, "Short read size. Data corruption will follow. Please "
+                     "provide a patch.\n");
+@@ -304,6 +311,7 @@
+         case DVDNAV_BLOCK_OK:
+             return len;
+         case DVDNAV_STOP:
++            priv->image_eof = priv->image != NULL;
+             return 0;
+         case DVDNAV_NAV_PACKET: {
+             pci_t *pnavpci = dvdnav_get_current_nav_pci(dvdnav);
+@@ -358,6 +366,90 @@
+     return 0;
+ }
+ 
++#if HAVE_DVDNAV_OPEN_STREAM
++static int dvdnav_seek_image(void *opaque, uint64_t position)
++{
++    struct priv *priv = opaque;
++    stream_t *image = priv->image;
++    if (position > INT64_MAX || mp_cancel_test(image->cancel))
++        return -1;
++    return stream_seek(image, position) ? 0 : -1;
++}
++
++static int dvdnav_read_image(void *opaque, void *buffer, int length)
++{
++    struct priv *priv = opaque;
++    stream_t *image = priv->image;
++    if (length < 0 || mp_cancel_test(image->cancel))
++        return -1;
++
++    int64_t remaining = priv->image_size - stream_tell(image);
++    int expected = MPMIN(length, MPMAX(0, remaining));
++    int bytes = stream_read(image, buffer, expected);
++    if (bytes != expected || mp_cancel_test(image->cancel))
++        return -1;
++    return bytes;
++}
++#endif
++
++static void configure_dvdnav(stream_t *stream, dvdnav_t *dvdnav, bool remote_image)
++{
++    // The HTTP stream already buffers reads. libdvdnav's cache can report a
++    // successful block even if its read-ahead request failed.
++    dvdnav_set_readahead_flag(dvdnav, !remote_image);
++    if (dvdnav_set_PGC_positioning_flag(dvdnav, 1) != DVDNAV_STATUS_OK)
++        MP_ERR(stream, "stream_dvdnav, failed to set PGC positioning\n");
++}
++
++static dvdnav_t *open_dvdnav_image(stream_t *stream)
++{
++#if HAVE_DVDNAV_OPEN_STREAM
++    struct priv *priv = stream->priv;
++    dvdnav_t *dvdnav = NULL;
++    dvdnav_stream_cb callbacks = {
++        .pf_seek = dvdnav_seek_image,
++        .pf_read = dvdnav_read_image,
++    };
++    if (dvdnav_open_stream(&dvdnav, priv, &callbacks) != DVDNAV_STATUS_OK)
++        return NULL;
++
++    configure_dvdnav(stream, dvdnav, true);
++    return dvdnav;
++#else
++    return NULL;
++#endif
++}
++
++static bool reopen_dvdnav_image(stream_t *stream, int title, const int64_t *pts)
++{
++    struct priv *priv = stream->priv;
++    // Restarting libdvdnav after DVDNAV_STOP resets the stream callbacks.
++    dvdnav_t *dvdnav = open_dvdnav_image(stream);
++    if (!dvdnav)
++        return false;
++
++    if (dvdnav_title_play(dvdnav, title + 1) != DVDNAV_STATUS_OK)
++        goto error;
++
++    int32_t angle, angles;
++    if (dvdnav_get_angle_info(priv->dvdnav, &angle, &angles) == DVDNAV_STATUS_OK &&
++        angle > 1)
++        dvdnav_angle_change(dvdnav, angle);
++
++    if (pts && dvdnav_time_search(dvdnav, *pts) != DVDNAV_STATUS_OK)
++        goto error;
++
++    dvdnav_close(priv->dvdnav);
++    priv->dvdnav = dvdnav;
++    priv->image_eof = false;
++    priv->had_initial_vts = false;
++    return true;
++
++error:
++    dvdnav_close(dvdnav);
++    return false;
++}
++
+ static int control(stream_t *stream, int cmd, void *arg)
+ {
+     struct priv *priv = stream->priv;
+@@ -442,8 +534,15 @@
+     }
+     case STREAM_CTRL_SET_CURRENT_TITLE: {
+         int title = *((unsigned int *) arg);
+-        if (dvdnav_title_play(priv->dvdnav, title + 1) != DVDNAV_STATUS_OK)
+-            break;
++        bool selected = priv->image_eof
++            ? reopen_dvdnav_image(stream, title, NULL)
++            : dvdnav_title_play(dvdnav, title + 1) == DVDNAV_STATUS_OK;
++        if (!selected)
++            break;
++        if (priv->image) {
++            priv->title = title;
++            priv->duration = 0;
++        }
+         stream_drop_buffers(stream);
+         return STREAM_OK;
+     }
+@@ -459,11 +558,16 @@
+         if (priv->duration && tm >= (int64_t)priv->duration * 90)
+             tm = (int64_t)priv->duration * 90 - 1;
+         uint32_t pos, len;
+-        if (dvdnav_get_position(dvdnav, &pos, &len) != DVDNAV_STATUS_OK)
++        if (!priv->image_eof && dvdnav_get_position(dvdnav, &pos, &len) != DVDNAV_STATUS_OK)
+             break;
+         MP_VERBOSE(stream, "seek to PTS %f (%"PRId64")\n", d, tm);
+-        if (dvdnav_time_search(dvdnav, tm) != DVDNAV_STATUS_OK)
+-            break;
++        if (priv->image_eof) {
++            if (!reopen_dvdnav_image(stream, priv->title, &tm))
++                break;
++            dvdnav = priv->dvdnav;
++        } else if (dvdnav_time_search(dvdnav, tm) != DVDNAV_STATUS_OK) {
++            break;
++        }
+         stream_drop_buffers(stream);
+         d = dvdnav_get_current_time(dvdnav) / 90000.0f;
+         MP_VERBOSE(stream, "landed at: %f\n", d);
+@@ -540,11 +644,13 @@
+     if (priv->dvdnav)
+         dvdnav_close(priv->dvdnav);
+     priv->dvdnav = NULL;
++    free_stream(priv->image);
+     if (priv->dvd_speed)
+         dvd_set_speed(s, priv->filename, -1);
+ }
+ 
+-static struct priv *new_dvdnav_stream(stream_t *stream, char *filename)
++static struct priv *new_dvdnav_stream(stream_t *stream, char *filename,
++                                     bool remote_image)
+ {
+     struct priv *priv = stream->priv;
+     const char *title_str;
+@@ -552,28 +658,40 @@
+     if (!filename)
+         return NULL;
+ 
+-    if (!(priv->filename = mp_get_user_path(priv, stream->global, filename)))
++    if (remote_image) {
++#if HAVE_DVDNAV_OPEN_STREAM
++        priv->image = stream_open_loopback_disc_image(stream, filename);
++        if (!priv->image)
++            return NULL;
++        priv->image_size = stream_get_size(priv->image);
++        priv->dvdnav = open_dvdnav_image(stream);
++#else
+         return NULL;
+-
+-    priv->dvd_speed = priv->opts->speed;
+-    dvd_set_speed(stream, priv->filename, priv->dvd_speed);
+-
+-    if (dvdnav_open(&(priv->dvdnav), priv->filename) != DVDNAV_STATUS_OK)
+-        return NULL;
++#endif
++    } else {
++        if (!(priv->filename = mp_get_user_path(priv, stream->global, filename)))
++            return NULL;
++
++        priv->dvd_speed = priv->opts->speed;
++        dvd_set_speed(stream, priv->filename, priv->dvd_speed);
++
++        if (dvdnav_open(&priv->dvdnav, priv->filename) != DVDNAV_STATUS_OK)
++            return NULL;
++    }
+ 
+     if (!priv->dvdnav)
+         return NULL;
+ 
+-    dvdnav_set_readahead_flag(priv->dvdnav, 1);
+-    if (dvdnav_set_PGC_positioning_flag(priv->dvdnav, 1) != DVDNAV_STATUS_OK)
+-        MP_ERR(stream, "stream_dvdnav, failed to set PGC positioning\n");
++    if (!remote_image)
++        configure_dvdnav(stream, priv->dvdnav, false);
++
+     /* report the title?! */
+     dvdnav_get_title_string(priv->dvdnav, &title_str);
+ 
+     return priv;
+ }
+ 
+-static int open_s_internal(stream_t *stream)
++static int open_s_internal(stream_t *stream, bool allow_remote_image)
+ {
+     struct priv *priv, *p;
+     priv = p = stream->priv;
+@@ -588,7 +706,10 @@
+         filename = p->opts->device;
+     else
+         filename = DEFAULT_OPTICAL_DEVICE;
+-    if (!new_dvdnav_stream(stream, filename)) {
++    bool remote_image = filename && stream_is_loopback_disc_image(filename);
++    if (remote_image && !allow_remote_image)
++        return STREAM_UNSAFE;
++    if (!new_dvdnav_stream(stream, filename, remote_image)) {
+         MP_ERR(stream, "Couldn't open DVD device: %s\n",
+                 filename);
+         ret = STREAM_ERROR;
+@@ -653,8 +774,11 @@
+     return ret;
+ }
+ 
+-static int open_s(stream_t *stream)
+-{
++static int open_s(stream_t *stream, const struct stream_open_args *args)
++{
++    if (args->special_arg)
++        return STREAM_UNSUPPORTED;
++
+     struct priv *priv = talloc_zero(stream, struct priv);
+     stream->priv = priv;
+ 
+@@ -684,13 +808,19 @@
+ 
+     priv->device = bstrto0(priv, bdevice);
+ 
+-    return open_s_internal(stream);
++    return open_s_internal(stream, (args->flags & STREAM_ORIGIN_MASK) == STREAM_ORIGIN_DIRECT);
+ }
+ 
+ const stream_info_t stream_info_dvdnav = {
+     .name = "dvdnav",
+-    .open = open_s,
+-    .protocols = (const char*const[]){ "dvd", "dvdnav", NULL },
++    .open2 = open_s,
++    .protocols = (const char*const[]){
++        "dvd", "dvdnav",
++#if HAVE_DVDNAV_OPEN_STREAM
++        "soia-dvd",
++#endif
++        NULL,
++    },
+     .stream_origin = STREAM_ORIGIN_UNSAFE,
+ };
+ 
+@@ -734,7 +864,7 @@
+     priv->device = bstrto0(priv, mp_dirname(path));
+ 
+     MP_INFO(stream, ".IFO detected. Redirecting to dvd://\n");
+-    return open_s_internal(stream);
++    return open_s_internal(stream, false);
+ 
+ unsupported:
+     talloc_free(priv);
+diff --git a/stream/stream_lavf.c b/stream/stream_lavf.c
+--- a/stream/stream_lavf.c
++++ b/stream/stream_lavf.c
+@@ -78,7 +78,7 @@
+ static const char *const http_like[] =
+     {"http", "https", "mmsh", "mmshttp", "httproxy", NULL};
+ 
+-static int open_f(stream_t *stream);
++static int open_f(stream_t *stream, const struct stream_open_args *args);
+ static struct mp_tags *read_icy(stream_t *stream);
+ 
+ static int fill_buffer(stream_t *s, void *buffer, int max_len)
+@@ -353,8 +353,11 @@
+     return (char *)filename;
+ }
+ 
+-static int open_f(stream_t *stream)
+-{
++static int open_f(stream_t *stream, const struct stream_open_args *args)
++{
++    if (args->special_arg)
++        return STREAM_UNSUPPORTED;
++
+     AVIOContext *avio = NULL;
+     int res = STREAM_ERROR;
+     AVDictionary *dict = NULL;
+@@ -406,6 +409,18 @@
+ 
+     mp_setup_av_network_options(&dict, NULL, stream->global, stream->log);
+ 
++    if (args->flags & STREAM_LOOPBACK_DISC_IMAGE) {
++        // Optical metadata reads seek frequently. Keep each request small until
++        // the read moves beyond the initial response, then use larger ranges.
++        av_dict_set_int(&dict, "initial_request_size", 128 * 1024, 0);
++        av_dict_set_int(&dict, "request_size", 1024 * 1024, 0);
++        av_dict_set(&dict, "headers", NULL, 0);
++        av_dict_set(&dict, "cookies", NULL, 0);
++        av_dict_set(&dict, "http_proxy", "no", 0);
++        av_dict_set(&dict, "icy", "0", 0);
++        av_dict_set_int(&dict, "max_redirects", 0, 0);
++    }
++
+     AVIOInterruptCB cb = {
+         .callback = interrupt_cb,
+         .opaque = stream,
+@@ -530,7 +545,7 @@
+ 
+ const stream_info_t stream_info_ffmpeg = {
+     .name = "ffmpeg",
+-    .open = open_f,
++    .open2 = open_f,
+     .get_protocols = get_safe_protocols,
+     .can_write = true,
+     .stream_origin = STREAM_ORIGIN_NET,
+@@ -542,7 +557,7 @@
+ // local filesystem.)
+ const stream_info_t stream_info_ffmpeg_unsafe = {
+     .name = "ffmpeg",
+-    .open = open_f,
++    .open2 = open_f,
+     .get_protocols = get_unsafe_protocols,
+     .stream_origin = STREAM_ORIGIN_UNSAFE,
+     .can_write = true,

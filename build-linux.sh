@@ -13,7 +13,7 @@ case "$BUILD_MACHINE" in
 esac
 FFMPEG_BUILD_NAME="${FFMPEG_BUILD_NAME:-linux-$FFMPEG_BUILD_ARCH}"
 FFMPEG_PREFIX="${FFMPEG_PREFIX:-$PROJECT_ROOT/vendor/ffmpeg-build/$FFMPEG_BUILD_NAME}"
-LOCAL_INSTALL_PREFIX="$PROJECT_ROOT/install"
+LOCAL_INSTALL_PREFIX="${LOCAL_INSTALL_PREFIX:-$PROJECT_ROOT/install}"
 
 if [ ! -d "$MPV_DIR" ]; then
     echo "Missing mpv source: $MPV_DIR"
@@ -35,6 +35,8 @@ case "$BUILD_ARCH" in
         echo "Warning: unverified Linux arch: $BUILD_ARCH" >&2
         ;;
 esac
+
+LOCAL_INSTALL_PREFIX="$LOCAL_INSTALL_PREFIX" bash "$PROJECT_ROOT/build-dvd-libs.sh"
 
 PKG_CONFIG_DIRS=""
 LD_LIBRARY_DIRS=""
@@ -64,6 +66,7 @@ MESON_ARGS=(
     --buildtype=release
     -Dlibmpv=true
     -Dcplayer=false
+    -Ddvdnav=enabled
     -Dlua=enabled
     -Dvulkan=enabled
     -Dwayland=enabled

@@ -55,9 +55,9 @@ Build a local runtime package:
 bash ./package-macos-runtime.sh --pkg-name libmpv-local-macos
 ```
 
-## Local Build (mingw64 / MSYS2)
+## Local Build (Windows / MSYS2)
 
-Download source and build in `MSYS2 MINGW64` shell:
+Download source and build in the MSYS2 `UCRT64` shell for x64 or `CLANGARM64` shell for arm64. Install `xz` in MSYS2 to unpack the pinned libudfread source. `build-mingw64.sh` builds and links libudfread for the active target.
 
 ```bash
 bash ./download.sh
@@ -78,7 +78,7 @@ Install dependencies on Ubuntu/Debian (example):
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
-  build-essential git curl python3 meson ninja-build pkg-config nasm \
+  build-essential git curl bzip2 xz-utils python3 meson ninja-build pkg-config nasm \
   libfreetype-dev libfribidi-dev liblcms2-dev libluajit-5.1-dev \
   libass-dev libopus-dev librubberband-dev \
   zlib1g-dev libbz2-dev liblzma-dev \
