@@ -21,12 +21,14 @@ if [ ! -d "$MPV_DIR" ]; then
     exit 1
 fi
 
-for tool in meson ninja pkg-config; do
+for tool in git meson ninja pkg-config; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "$tool not found in PATH" >&2
         exit 1
     fi
 done
+
+bash "$PROJECT_ROOT/download.sh" --apply-linux-wayland-patch
 
 BUILD_ARCH="$(uname -m)"
 case "$BUILD_ARCH" in
@@ -64,12 +66,19 @@ cd "$MPV_DIR"
 
 MESON_ARGS=(
     --buildtype=release
+    -Db_lundef=false
     -Dlibmpv=true
     -Dcplayer=false
     -Ddvdnav=enabled
     -Dlua=enabled
     -Dvulkan=enabled
     -Dwayland=enabled
+    -Dgl=enabled
+    -Dplain-gl=enabled
+    -Degl=enabled
+    -Degl-wayland=disabled
+    -Degl-drm=disabled
+    -Degl-x11=disabled
     -Dx11=disabled
     -Dpulse=enabled
 )

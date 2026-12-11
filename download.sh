@@ -18,10 +18,204 @@ apply_disc_image_patch() {
     git -C "$PROJECT_ROOT" apply --directory=vendor/mpv "$patch_file"
 }
 
+apply_linux_wayland_vulkan_patch() {
+    local linux_patch
+    IFS= read -r -d '' linux_patch <<'PATCH' || true
+diff --git a/video/out/gpu/context.c b/video/out/gpu/context.c
+--- a/video/out/gpu/context.c
++++ b/video/out/gpu/context.c
+@@ -33,6 +33,12 @@
+ #include "context.h"
+ #include "spirv.h"
+
++#if defined(__linux__) && HAVE_WAYLAND && HAVE_VULKAN
++#include "mpv/client.h"
++#include "video/out/vulkan/context.h"
++#include "video/out/vulkan/utils.h"
++#endif
++
+ /* OpenGL */
+ extern const struct ra_ctx_fns ra_ctx_glx;
+ extern const struct ra_ctx_fns ra_ctx_x11_egl;
+@@ -76,6 +82,31 @@
+     .uninit         = dummy_uninit,
+ };
+
++#if defined(__linux__) && HAVE_WAYLAND && HAVE_VULKAN
++extern const struct ra_ctx_fns ra_ctx_vulkan_soia_wayland;
++
++typedef void (*SoiaWaylandVkProc)(void);
++MPV_EXPORT SoiaWaylandVkProc mpv_soia_wayland_vk_resolve(const char *name);
++
++SoiaWaylandVkProc mpv_soia_wayland_vk_resolve(const char *name)
++{
++    if (!name)
++        return NULL;
++
++#define RESOLVE(fn) if (strcmp(name, #fn) == 0) return (SoiaWaylandVkProc)fn
++    RESOLVE(mpvk_init);
++    RESOLVE(mpvk_uninit);
++    RESOLVE(ra_vk_ctx_init);
++    RESOLVE(ra_vk_ctx_uninit);
++    RESOLVE(ra_vk_ctx_resize);
++    RESOLVE(vo_wakeup);
++    RESOLVE(ra_add_native_resource);
++    RESOLVE(vkGetInstanceProcAddr);
++#undef RESOLVE
++    return NULL;
++}
++#endif
++
+ static const struct ra_ctx_fns *const contexts[] = {
+     &ra_ctx_dummy,
+ // Direct3D contexts:
+@@ -90,6 +121,9 @@
+ #endif
+ #if HAVE_WAYLAND
+     &ra_ctx_vulkan_wayland,
++#if defined(__linux__)
++    &ra_ctx_vulkan_soia_wayland,
++#endif
+ #endif
+ #if HAVE_X11
+     &ra_ctx_vulkan_xlib,
+PATCH
+    if git -C "$PROJECT_ROOT" apply --reverse --check --directory=vendor/mpv - <<< "$linux_patch" 2>/dev/null; then
+        return
+    fi
+    git -C "$PROJECT_ROOT" apply --directory=vendor/mpv - <<< "$linux_patch"
+}
+
+apply_linux_wayland_patch() {
+    local egl_patch
+    IFS= read -r -d '' egl_patch <<'PATCH' || true
+diff --git a/video/out/gpu/context.c b/video/out/gpu/context.c
+--- a/video/out/gpu/context.c
++++ b/video/out/gpu/context.c
+@@ -33,10 +33,18 @@
+ #include "context.h"
+ #include "spirv.h"
+
+-#if defined(__linux__) && HAVE_WAYLAND && HAVE_VULKAN
++#if defined(__linux__) && HAVE_WAYLAND
++#if HAVE_VULKAN || (HAVE_GL && HAVE_EGL)
+ #include "mpv/client.h"
++#endif
++#if HAVE_GL && HAVE_EGL
++#include "video/out/opengl/context.h"
++#include "video/out/opengl/egl_helpers.h"
++#endif
++#if HAVE_VULKAN
+ #include "video/out/vulkan/context.h"
+ #include "video/out/vulkan/utils.h"
++#endif
+ #endif
+
+ /* OpenGL */
+@@ -82,9 +90,15 @@
+     .uninit         = dummy_uninit,
+ };
+
+-#if defined(__linux__) && HAVE_WAYLAND && HAVE_VULKAN
++#if defined(__linux__) && HAVE_WAYLAND
++#if HAVE_GL && HAVE_EGL
++extern const struct ra_ctx_fns ra_ctx_opengl_soia_wayland;
++#endif
++#if HAVE_VULKAN
+ extern const struct ra_ctx_fns ra_ctx_vulkan_soia_wayland;
+-
++#endif
++
++#if HAVE_VULKAN || (HAVE_GL && HAVE_EGL)
+ typedef void (*SoiaWaylandVkProc)(void);
+ MPV_EXPORT SoiaWaylandVkProc mpv_soia_wayland_vk_resolve(const char *name);
+
+@@ -94,17 +108,30 @@
+         return NULL;
+
+ #define RESOLVE(fn) if (strcmp(name, #fn) == 0) return (SoiaWaylandVkProc)fn
++#if HAVE_VULKAN
+     RESOLVE(mpvk_init);
+     RESOLVE(mpvk_uninit);
+     RESOLVE(ra_vk_ctx_init);
+     RESOLVE(ra_vk_ctx_uninit);
+     RESOLVE(ra_vk_ctx_resize);
++    RESOLVE(vkGetInstanceProcAddr);
++#endif
++#if HAVE_GL && HAVE_EGL
++    RESOLVE(mpegl_get_display);
++    RESOLVE(mpegl_create_context_cb);
++    RESOLVE(mpegl_create_window_surface);
++    RESOLVE(mpegl_load_functions);
++    RESOLVE(ra_gl_ctx_init);
++    RESOLVE(ra_gl_ctx_uninit);
++    RESOLVE(ra_gl_ctx_resize);
++    RESOLVE(ta_zalloc_size);
++#endif
+     RESOLVE(vo_wakeup);
+     RESOLVE(ra_add_native_resource);
+-    RESOLVE(vkGetInstanceProcAddr);
+ #undef RESOLVE
+     return NULL;
+ }
++#endif
+ #endif
+
+ static const struct ra_ctx_fns *const contexts[] = {
+@@ -135,6 +162,9 @@
+ #endif
+
+ // OpenGL contexts:
++#if defined(__linux__) && HAVE_WAYLAND && HAVE_GL && HAVE_EGL
++    &ra_ctx_opengl_soia_wayland,
++#endif
+ #if HAVE_EGL_ANDROID
+     &ra_ctx_android,
+ #endif
+diff --git a/video/out/opengl/egl_helpers.h b/video/out/opengl/egl_helpers.h
+--- a/video/out/opengl/egl_helpers.h
++++ b/video/out/opengl/egl_helpers.h
+@@ -20,4 +20,6 @@ struct mpegl_cb {
+     // be found.
+     int (*refine_config)(void *user_data, EGLConfig *configs, int num_configs);
+     void *user_data;
++    // Skip desktop OpenGL on a retry while respecting --opengl-es=no.
++    bool gles_only;
+ };
+diff --git a/video/out/opengl/egl_helpers.c b/video/out/opengl/egl_helpers.c
+--- a/video/out/opengl/egl_helpers.c
++++ b/video/out/opengl/egl_helpers.c
+@@ -322,5 +322,5 @@ bool mpegl_create_context_cb(struct ra_ctx *ctx, EGLDisplay display,
+     bool r = false;
+-    if (!r && (mode == GLES_NO || mode == GLES_AUTO))
++    if (!cb.gles_only && (mode == GLES_NO || mode == GLES_AUTO))
+         r = create_context(ctx, display, false, cb, opts, out_context, out_config);
+     if (!r && (mode == GLES_YES || mode == GLES_AUTO))
+         r = create_context(ctx, display, true, cb, opts, out_context, out_config);
+PATCH
+    if git -C "$PROJECT_ROOT" apply --reverse --check --directory=vendor/mpv - <<< "$egl_patch" 2>/dev/null; then
+        return
+    fi
+    apply_linux_wayland_vulkan_patch
+    git -C "$PROJECT_ROOT" apply --directory=vendor/mpv - <<< "$egl_patch"
+}
+
+apply_runtime_patches() {
+    apply_disc_image_patch
+    if [ "$(uname -s)" = "Linux" ]; then
+        apply_linux_wayland_patch
+    fi
+}
+
+if [ "${1:-}" = "--apply-linux-wayland-patch" ]; then
+    apply_linux_wayland_patch
+    exit 0
+fi
+
 mkdir -p "$VENDOR_DIR"
 
 if [ -f "$VERSION_FILE" ] && [ "$(cat "$VERSION_FILE")" = "$MPV_VERSION" ]; then
-    apply_disc_image_patch
+    apply_runtime_patches
     echo "mpv v${MPV_VERSION} already exists at $MPV_DIR"
     exit 0
 fi
@@ -95,7 +289,7 @@ mkdir -p "$MPV_DIR"
 curl --fail --location --retry 3 --retry-delay 2 --output "$TARBALL" "$SOURCE_URL"
 tar -zxf "$TARBALL" -C "$MPV_DIR" --strip-components=1 && apply_patch
 patch -d vendor/mpv -p1 -N < patches/mpv/0001-ao_coreaudio-fix-init-failure-on-macOS-27.patch
-apply_disc_image_patch
+apply_runtime_patches
 echo "$MPV_VERSION" > "$VERSION_FILE"
 rm -f "$TARBALL"
 echo "Done: $MPV_DIR"

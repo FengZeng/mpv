@@ -83,6 +83,11 @@ EOF
     fi
 fi
 
+OPENGL_OPTION=disabled
+if [ "$BUILD_OS" = "Linux" ]; then
+    OPENGL_OPTION=enabled
+fi
+
 MESON_ARGS=(
     --buildtype=release
     --prefix="$INSTALL_PREFIX"
@@ -93,13 +98,17 @@ MESON_ARGS=(
     -Dfuzz=false
     -Dvulkan=enabled
     -Dvk-proc-addr=enabled
-    -Dopengl=disabled
+    -Dopengl="$OPENGL_OPTION"
     -Dglslang=disabled
     -Dshaderc=enabled
     -Dlcms=enabled
     -Dunwind=disabled
     -Dxxhash=disabled
 )
+
+if [ "$BUILD_OS" = "Linux" ] && [ -f "$SOURCE_DIR/buildout/meson-private/coredata.dat" ]; then
+    MESON_ARGS+=( --reconfigure )
+fi
 
 if "$PKG_CONFIG" --exists dovi; then
     MESON_ARGS+=( -Dlibdovi=enabled )

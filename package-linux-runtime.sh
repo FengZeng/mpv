@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+export LC_ALL=C
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="${PROJECT_ROOT}/vendor/mpv/buildout"
@@ -8,27 +9,41 @@ SOIA_UTILS_DIR="${PROJECT_ROOT}/vendor/soia_utils"
 CONFIG_DATA_SRC="${PROJECT_ROOT}/vendor/config.data"
 OUT_DIR="${PROJECT_ROOT}/release"
 PKG_NAME=""
+CREATE_ARCHIVE=false
 DEFAULT_PKG_NAME="libmpv-local-linux"
 ORIGINAL_ARGC="$#"
 BUILD_MACHINE="$(uname -m)"
 case "$BUILD_MACHINE" in
-  arm64) FFMPEG_BUILD_ARCH="aarch64" ;;
-  *) FFMPEG_BUILD_ARCH="$BUILD_MACHINE" ;;
+  aarch64|arm64)
+    TARGET_TRIPLE="aarch64-unknown-linux-gnu"
+    ELF_MACHINE="AArch64"
+    FFMPEG_BUILD_ARCH="aarch64"
+    ;;
+  x86_64)
+    TARGET_TRIPLE="x86_64-unknown-linux-gnu"
+    ELF_MACHINE="Advanced Micro Devices X86-64"
+    FFMPEG_BUILD_ARCH="x86_64"
+    ;;
+  *)
+    echo "Unsupported Linux architecture: $BUILD_MACHINE" >&2
+    exit 1
+    ;;
 esac
 FFMPEG_BUILD_NAME="${FFMPEG_BUILD_NAME:-linux-$FFMPEG_BUILD_ARCH}"
 FFMPEG_PREFIX="${FFMPEG_PREFIX:-$PROJECT_ROOT/vendor/ffmpeg-build/$FFMPEG_BUILD_NAME}"
 LOCAL_INSTALL_PREFIX="${LOCAL_INSTALL_PREFIX:-$PROJECT_ROOT/install}"
+SOIA_UTILS_SRC="$SOIA_UTILS_DIR/$TARGET_TRIPLE/libsoia_utils.so"
 
 usage() {
   cat <<'USAGE'
 Usage:
-  bash ./package-linux-runtime.sh --pkg-name <name> [--build-dir <dir>] [--out-dir <dir>]
+  bash ./package-linux-runtime.sh --pkg-name <name> [--build-dir <dir>] [--out-dir <dir>] [--archive]
 
 Build a self-contained Linux runtime package:
   - libmpv shared libraries (.so*)
-  - all runtime shared library dependencies except core glibc/loader libs (recursive)
-  - runtime search path rewritten to $ORIGIN (when patchelf is available)
-  - SHA256 checksum
+  - runtime dependencies (host provides glibc, EGL and PulseAudio)
+  - runtime search path rewritten to $ORIGIN
+  - with --archive, a .tar.xz and SHA256 checksum in the current directory
 Defaults:
   (no args) --pkg-name libmpv-local-linux
 USAGE
@@ -47,6 +62,10 @@ while [ "$#" -gt 0 ]; do
     --pkg-name)
       PKG_NAME="$2"
       shift 2
+      ;;
+    --archive)
+      CREATE_ARCHIVE=true
+      shift
       ;;
     -h|--help)
       usage
@@ -75,19 +94,42 @@ if [ ! -d "$BUILD_DIR" ]; then
   exit 1
 fi
 
-if ! command -v readelf >/dev/null 2>&1; then
-  echo "readelf not found in PATH" >&2
-  exit 1
+for tool in readelf patchelf; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "$tool not found in PATH" >&2
+    exit 1
+  fi
+done
+if "$CREATE_ARCHIVE"; then
+  for tool in xz sha256sum; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "$tool not found in PATH" >&2
+      exit 1
+    fi
+  done
+  if [[ "$PKG_NAME" == */* ]]; then
+    echo "--pkg-name must be a file name" >&2
+    exit 1
+  fi
 fi
 
-LIB_DIR="$OUT_DIR/lib"
-mkdir -p "$LIB_DIR"
-rm -f "$LIB_DIR"/*
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
+TMP_DIR="$(mktemp -d "$OUT_DIR/.mpv-runtime.XXXXXX")"
+ARCHIVE_TMP_DIR=""
+cleanup() {
+  if [ -n "$ARCHIVE_TMP_DIR" ]; then
+    rm -rf -- "$ARCHIVE_TMP_DIR"
+  fi
+  rm -rf -- "$TMP_DIR"
+}
+trap cleanup EXIT
 
-TMP_DIR="$(mktemp -d)"
+LIB_DIR="$TMP_DIR/lib"
 VISITED_FILE="${TMP_DIR}/visited.txt"
+mkdir -p "$LIB_DIR"
 touch "$VISITED_FILE"
-trap 'rm -rf "$TMP_DIR"' EXIT
+shopt -s nullglob
 
 already_visited() {
   grep -Fqx -- "$1" "$VISITED_FILE"
@@ -118,6 +160,22 @@ list_rpaths() {
     }'
 }
 
+verify_elf() {
+  local file="$1"
+  if ! readelf -h "$file" | awk -v machine="$ELF_MACHINE" '
+    /^[[:space:]]*Class:/ {elf64 = ($2 == "ELF64")}
+    /^[[:space:]]*Type:/ {shared = ($2 == "DYN")}
+    /^[[:space:]]*Machine:/ {
+      sub(/^[[:space:]]*Machine:[[:space:]]*/, "")
+      native = ($0 == machine)
+    }
+    END {exit !(elf64 && shared && native)}
+  '; then
+    echo "Expected an ELF shared library for $BUILD_MACHINE: $file" >&2
+    return 1
+  fi
+}
+
 is_system_dep_path() {
   case "$(basename "$1")" in
     linux-vdso.so.1)
@@ -145,21 +203,20 @@ is_system_dep_path() {
 }
 
 resolve_dep() {
-  local owner="$1"
+  local owner_dir="$1"
   local dep="$2"
-  local owner_dir candidate rpath expanded path_dir arch_dir
-  owner_dir="$(cd "$(dirname "$owner")" && pwd)"
-  arch_dir="$(uname -m)-linux-gnu"
+  local rpaths="$3"
+  local candidate rpath expanded path_dir
+  local arch_dir="$FFMPEG_BUILD_ARCH-linux-gnu"
 
-  case "$dep" in
-    /*)
-      [ -e "$dep" ] && { echo "$dep"; return 0; }
-      ;;
-  esac
-
-  if [[ "$dep" == */* ]]; then
-    candidate="${owner_dir}/${dep}"
-    [ -e "$candidate" ] && { echo "$candidate"; return 0; }
+  candidate="${dep//\$\{ORIGIN\}/$owner_dir}"
+  candidate="${candidate//\$ORIGIN/$owner_dir}"
+  if [[ "$candidate" == */* ]]; then
+    if [[ "$candidate" != /* ]]; then
+      candidate="$owner_dir/$candidate"
+    fi
+    [ -f "$candidate" ] && printf '%s\n' "$candidate"
+    return
   fi
 
   while IFS= read -r rpath; do
@@ -170,13 +227,12 @@ resolve_dep() {
       expanded="${expanded//\$\{ORIGIN\}/$owner_dir}"
       expanded="${expanded//\$ORIGIN/$owner_dir}"
       candidate="${expanded}/${dep}"
-      [ -e "$candidate" ] && { echo "$candidate"; return 0; }
+      [ -f "$candidate" ] && { echo "$candidate"; return 0; }
     done
-  done < <(list_rpaths "$owner")
+  done <<< "$rpaths"
 
   for path_dir in \
     "$owner_dir" \
-    "$LIB_DIR" \
     "$BUILD_DIR" \
     "$LOCAL_INSTALL_PREFIX/lib" \
     "$FFMPEG_PREFIX/lib" \
@@ -189,35 +245,35 @@ resolve_dep() {
     "/lib"; do
     [ -n "$path_dir" ] || continue
     candidate="${path_dir}/${dep}"
-    [ -e "$candidate" ] && { echo "$candidate"; return 0; }
+    [ -f "$candidate" ] && { echo "$candidate"; return 0; }
   done
 
-  OLD_IFS="$IFS"
-  IFS=':'
-  for path_dir in ${LD_LIBRARY_PATH:-}; do
+  local -a library_paths
+  IFS=':' read -r -a library_paths <<< "${LD_LIBRARY_PATH:-}"
+  for path_dir in "${library_paths[@]}"; do
     [ -n "$path_dir" ] || continue
     candidate="${path_dir}/${dep}"
-    if [ -e "$candidate" ]; then
-      IFS="$OLD_IFS"
+    if [ -f "$candidate" ]; then
       echo "$candidate"
       return 0
     fi
   done
-  IFS="$OLD_IFS"
-
   return 1
 }
 
 scan_and_copy_deps() {
   local owner="$1"
-  local owner_canonical dep resolved dep_name target
+  local owner_canonical owner_dir needed rpaths dep resolved target
 
-  [ -e "$owner" ] || return 0
   owner_canonical="$(canonical_path "$owner")"
   if already_visited "$owner_canonical"; then
     return 0
   fi
+  verify_elf "$owner"
   mark_visited "$owner_canonical"
+  owner_dir="$(cd "$(dirname "$owner")" && pwd -P)"
+  needed="$(list_needed_deps "$owner")"
+  rpaths="$(list_rpaths "$owner")"
 
   while IFS= read -r dep; do
     [ -n "$dep" ] || continue
@@ -226,32 +282,37 @@ scan_and_copy_deps() {
       continue
     fi
 
-    if ! resolved="$(resolve_dep "$owner" "$dep")"; then
+    if ! resolved="$(resolve_dep "$owner_dir" "$dep" "$rpaths")"; then
       echo "Unresolved non-system dependency: $dep (owner: $owner)" >&2
       return 1
     fi
 
-    dep_name="$(basename "$dep")"
-    target="${LIB_DIR}/${dep_name}"
-    if [ ! -e "$target" ]; then
+    target="$LIB_DIR/${dep##*/}"
+    if [ -e "$target" ]; then
+      if ! cmp -s "$resolved" "$target"; then
+        echo "Conflicting sources for $dep (owner: $owner, resolved: $resolved)" >&2
+        return 1
+      fi
+    else
       cp -vL "$resolved" "$target"
-      chmod u+w "$target" || true
+      chmod u+w "$target"
     fi
 
-    scan_and_copy_deps "$target"
-  done < <(list_needed_deps "$owner")
+    scan_and_copy_deps "$resolved"
+  done <<< "$needed"
 }
 
-rewrite_rpath_if_possible() {
-  local file
-  if ! command -v patchelf >/dev/null 2>&1; then
-    echo "Warning: patchelf not found; skip RPATH rewrite to \$ORIGIN." >&2
-    return 0
-  fi
-
+rewrite_runtime_paths() {
+  local file needed dep
   for file in "$LIB_DIR"/*.so*; do
     [ -f "$file" ] || continue
     [ -L "$file" ] && continue
+    needed="$(list_needed_deps "$file")"
+    while IFS= read -r dep; do
+      if [[ "$dep" == */* ]]; then
+        patchelf --replace-needed "$dep" "${dep##*/}" "$file"
+      fi
+    done <<< "$needed"
     patchelf --set-rpath '$ORIGIN' "$file"
   done
 }
@@ -271,10 +332,18 @@ strip_shared_libs_if_possible() {
 }
 
 verify_deps_resolved() {
-  local file dep dep_name
+  local file link_target needed dep
 
   for file in "$LIB_DIR"/*.so*; do
-    [ -e "$file" ] || continue
+    if [ -L "$file" ]; then
+      link_target="$(readlink "$file")"
+      if [[ "$link_target" == */* || ! -f "$file" ]]; then
+        echo "Invalid packaged library symlink: $file -> $link_target" >&2
+        return 1
+      fi
+      continue
+    fi
+    needed="$(list_needed_deps "$file")"
     while IFS= read -r dep; do
       [ -n "$dep" ] || continue
 
@@ -282,56 +351,71 @@ verify_deps_resolved() {
         continue
       fi
 
-      dep_name="$(basename "$dep")"
-      if [ -e "$LIB_DIR/$dep_name" ]; then
+      if [ -f "$LIB_DIR/$dep" ]; then
         continue
       fi
 
       echo "Packaged dependency missing: $dep (owner: $file)" >&2
       return 1
-    done < <(list_needed_deps "$file")
+    done <<< "$needed"
   done
 }
 
 copy_root_mpv_libs() {
-  local found=0
   local src
-  shopt -s nullglob
+  if [ ! -f "$BUILD_DIR/libmpv.so.2" ]; then
+    echo "Missing libmpv.so.2 in $BUILD_DIR" >&2
+    return 1
+  fi
   for src in "$BUILD_DIR"/libmpv*.so*; do
     if [ -f "$src" ] || [ -L "$src" ]; then
       cp -vP "$src" "$LIB_DIR/"
-      found=1
     fi
   done
-  if [ "$found" -eq 0 ]; then
-    echo "No libmpv*.so* found in $BUILD_DIR" >&2
-    exit 1
-  fi
 }
 
 copy_soia_utils_lib() {
-  local arch triple src
-  arch="$(uname -m)"
-  case "$arch" in
-    x86_64)
-      triple="x86_64-unknown-linux-gnu"
-      ;;
-    aarch64|arm64)
-      triple="aarch64-unknown-linux-gnu"
-      ;;
-    *)
-      echo "Unsupported Linux architecture for soia_utils: $arch" >&2
-      exit 1
-      ;;
-  esac
-
-  src="${SOIA_UTILS_DIR}/${triple}/libsoia_utils.so"
-  if [ ! -f "$src" ]; then
-    echo "soia_utils shared library not found for ${triple}: $src" >&2
-    exit 1
+  if [ ! -f "$SOIA_UTILS_SRC" ]; then
+    echo "soia_utils shared library not found: $SOIA_UTILS_SRC" >&2
+    return 1
   fi
+  cp -vL "$SOIA_UTILS_SRC" "$LIB_DIR/"
+}
 
-  cp -vP "$src" "$LIB_DIR/"
+verify_soia_wayland_backend() {
+  local mpv_symbols soia_symbols vulkan_symbol suffix symbol resolver
+  mpv_symbols="$(readelf --wide --dyn-syms "$LIB_DIR/libmpv.so.2")"
+  soia_symbols="$(readelf --wide --dyn-syms "$LIB_DIR/libsoia_utils.so")"
+
+  vulkan_symbol="$(awk '$7 == "UND" && $8 ~ /^ra_ctx_vulkan_soia_wayland(_v[[:digit:]]+)?$/ {print $8; exit}' <<< "$mpv_symbols")"
+  if [ -z "$vulkan_symbol" ]; then
+    echo "libmpv is missing the Soia Wayland Vulkan backend reference." >&2
+    return 1
+  fi
+  suffix="${vulkan_symbol#ra_ctx_vulkan_soia_wayland}"
+
+  for symbol in "$vulkan_symbol" "ra_ctx_opengl_soia_wayland$suffix"; do
+    if ! awk -v symbol="$symbol" '$7 == "UND" && $8 == symbol {found = 1} END {exit !found}' <<< "$mpv_symbols"; then
+      echo "libmpv must reference $symbol." >&2
+      return 1
+    fi
+    if ! awk -v symbol="$symbol" '
+      $4 == "OBJECT" && $5 == "GLOBAL" && $6 == "DEFAULT" && $7 != "UND" && $8 == symbol {found = 1}
+      END {exit !found}
+    ' <<< "$soia_symbols"; then
+      echo "libsoia_utils.so must export $symbol. Rebuild it with the matching mpv build." >&2
+      return 1
+    fi
+  done
+
+  resolver="mpv_soia_wayland_vk_resolve$suffix"
+  if ! awk -v symbol="$resolver" '
+    $4 == "FUNC" && $5 == "GLOBAL" && $6 == "DEFAULT" && $7 != "UND" && $8 == symbol {found = 1}
+    END {exit !found}
+  ' <<< "$mpv_symbols"; then
+    echo "libmpv must export $resolver." >&2
+    return 1
+  fi
 }
 
 copy_config_data() {
@@ -340,28 +424,54 @@ copy_config_data() {
     exit 1
   fi
 
-  mkdir -p "$LIB_DIR"
   cp -vP "$CONFIG_DATA_SRC" "${LIB_DIR}/config.data"
+}
+
+install_runtime() {
+  local final_dir="$OUT_DIR/lib"
+  local previous_dir="$TMP_DIR/previous-lib"
+  if [ -e "$final_dir" ] || [ -L "$final_dir" ]; then
+    mv -T -- "$final_dir" "$previous_dir"
+  fi
+  if ! mv -T -- "$LIB_DIR" "$final_dir"; then
+    if [ -e "$previous_dir" ] || [ -L "$previous_dir" ]; then
+      mv -T -- "$previous_dir" "$final_dir"
+    fi
+    return 1
+  fi
 }
 
 echo "Preparing Linux runtime bundle from: $BUILD_DIR"
 copy_root_mpv_libs
 copy_soia_utils_lib
+verify_elf "$LIB_DIR/libmpv.so.2"
+verify_elf "$LIB_DIR/libsoia_utils.so"
+verify_soia_wayland_backend
 copy_config_data
 
-for file in "$LIB_DIR"/libmpv*.so* "$LIB_DIR"/libsoia_utils*.so*; do
-  [ -e "$file" ] || continue
+for file in "$BUILD_DIR"/libmpv*.so* "$SOIA_UTILS_SRC"; do
+  [ -f "$file" ] || continue
   scan_and_copy_deps "$file"
 done
 
-if [ -n "${CI:-}" ]; then
-  rewrite_rpath_if_possible
+rewrite_runtime_paths
+if "$CREATE_ARCHIVE"; then
   strip_shared_libs_if_possible
-  verify_deps_resolved
+fi
+verify_deps_resolved
 
-  tar -czf "${PKG_NAME}.tar.gz" -C "$OUT_DIR" .
-  sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+if "$CREATE_ARCHIVE"; then
+  ARCHIVE_NAME="${PKG_NAME}.tar.xz"
+  ARCHIVE_TMP_DIR="$(mktemp -d "$PWD/.mpv-runtime-archive.XXXXXX")"
+  tar -cf - -C "$TMP_DIR" lib | xz -T2 -6 > "$ARCHIVE_TMP_DIR/$ARCHIVE_NAME"
+  (cd "$ARCHIVE_TMP_DIR" && sha256sum -- "$ARCHIVE_NAME" > "$ARCHIVE_NAME.sha256")
+fi
 
-  echo "Created package: ${PKG_NAME}.tar.gz"
-  echo "Created checksum: ${PKG_NAME}.tar.gz.sha256"
+install_runtime
+echo "Prepared runtime libraries: $OUT_DIR/lib"
+if "$CREATE_ARCHIVE"; then
+  mv -fT -- "$ARCHIVE_TMP_DIR/$ARCHIVE_NAME" "$ARCHIVE_NAME"
+  mv -fT -- "$ARCHIVE_TMP_DIR/$ARCHIVE_NAME.sha256" "$ARCHIVE_NAME.sha256"
+  echo "Created package: $ARCHIVE_NAME"
+  echo "Created checksum: $ARCHIVE_NAME.sha256"
 fi

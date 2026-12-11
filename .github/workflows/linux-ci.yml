@@ -48,7 +48,7 @@ jobs:
             zlib1g-dev libbz2-dev liblzma-dev \
             libpipewire-0.3-dev libpulse-dev \
             libxss-dev \
-            libwayland-dev wayland-protocols libxkbcommon-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libegl-dev \
             libarchive-dev libbluray-dev libcdio-paranoia-dev libdvdnav-dev \
             libzimg-dev libvulkan-dev libshaderc-dev
 
@@ -89,15 +89,16 @@ jobs:
           bash ./package-linux-runtime.sh \
             --build-dir "$GITHUB_WORKSPACE/vendor/mpv/buildout" \
             --out-dir "$GITHUB_WORKSPACE/release" \
-            --pkg-name "$PKG_NAME"
+            --pkg-name "$PKG_NAME" \
+            --archive
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: libmpv-manual-linux-x64-${{ github.run_number }}
           path: |
-            libmpv-*.tar.gz
-            libmpv-*.tar.gz.sha256
+            libmpv-*.tar.xz
+            libmpv-*.tar.xz.sha256
           compression-level: 0
 
   linux-arm64:
@@ -127,7 +128,7 @@ jobs:
             zlib1g-dev libbz2-dev liblzma-dev \
             libpipewire-0.3-dev libpulse-dev \
             libxss-dev \
-            libwayland-dev wayland-protocols libxkbcommon-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libegl-dev \
             libarchive-dev libbluray-dev libcdio-paranoia-dev libdvdnav-dev \
             libzimg-dev libvulkan-dev libshaderc-dev
 
@@ -168,13 +169,14 @@ jobs:
           bash ./package-linux-runtime.sh \
             --build-dir "$GITHUB_WORKSPACE/vendor/mpv/buildout" \
             --out-dir "$GITHUB_WORKSPACE/release" \
-            --pkg-name "$PKG_NAME"
+            --pkg-name "$PKG_NAME" \
+            --archive
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: libmpv-manual-linux-arm64-${{ github.run_number }}
           path: |
-            libmpv-*.tar.gz
-            libmpv-*.tar.gz.sha256
+            libmpv-*.tar.xz
+            libmpv-*.tar.xz.sha256
           compression-level: 0

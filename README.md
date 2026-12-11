@@ -84,9 +84,9 @@ sudo apt-get install -y \
   zlib1g-dev libbz2-dev liblzma-dev \
   libpipewire-0.3-dev libpulse-dev \
   libxss-dev libxpresent-dev \
-  libwayland-dev wayland-protocols libxkbcommon-dev \
+  libwayland-dev wayland-protocols libxkbcommon-dev libegl-dev \
   libarchive-dev libbluray-dev libcdio-paranoia-dev libdvdnav-dev \
-  libzimg-dev libplacebo-dev libvulkan-dev patchelf
+  libzimg-dev libvulkan-dev libshaderc-dev patchelf
 ```
 
 Download source and build:
@@ -95,12 +95,19 @@ Download source and build:
 export PATH="$PWD/vendor/meson-bin:$PATH"
 bash ./ensure-meson.sh
 bash ./download.sh
+bash ./build-libplacebo.sh
 bash ./build-ffmpeg.sh
 bash ./build-linux.sh
 ```
 
-Build a local runtime package:
+Prepare the Linux runtime in `release/lib/`. The packaging script requires `patchelf` to set the library search path before verifying the runtime dependencies.
 
 ```bash
-bash ./package-linux-runtime.sh --pkg-name libmpv-local-linux
+bash ./package-linux-runtime.sh
+```
+
+To also write the `.tar.xz` archive and its `.sha256` checksum in the current directory, use `--archive`.
+
+```bash
+bash ./package-linux-runtime.sh --archive --pkg-name libmpv-local-linux
 ```
